@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
@@ -144,30 +145,9 @@ namespace LucasSpider.Agent
 						break;
 					}
 				case Request request:
-					Task.Factory.StartNew(async () =>
-					{
-						var response = await _downloader.DownloadAsync(request);
-						if (response == null)
-						{
-							return;
-						}
-
-						response.Agent = _options.AgentId;
-
-						var topic = string.Format(Topics.Spider, request.Owner);
-						await _messageQueue.PublishAsBytesAsync(topic, response);
-
-						if (_messageQueue.IsDistributed)
-						{
-							_logger.LogInformation("Agent {AgentName} download {RequestUri}, {Hash} for {Owner} completed",
-								_options.AgentName, request.RequestUri, request.Hash, request.Owner);
-						}
-						else
-						{
-							_logger.LogInformation("{Owner} download {RequestUri}, {Hash} completed",
-								request.Owner, request.RequestUri, request.Hash);
-						}
-					}).ConfigureAwait(false).GetAwaiter();
+					_logger.LogDebug("Agent {AgentName} received request: {RequestUri}, {Hash} from {SpiderId} with speed: {Speed}",
+						_options.AgentName, request.RequestUri, request.Hash, request.Owner, request.Speed);
+					await HandleDownloadRequestAsync(request);
 					break;
 				default:
 					{
@@ -175,6 +155,38 @@ namespace LucasSpider.Agent
 						_logger.LogWarning("Message not supported: {msg}", msg);
 						break;
 					}
+			}
+		}
+
+		private async Task HandleDownloadRequestAsync(Request request)
+		{
+			if (request.AttemptDeadlineUtc != default)
+			{
+				var remaining = request.AttemptDeadlineUtc - DateTimeOffset.UtcNow;
+				request.AttemptDeadlineTimestamp = Stopwatch.GetTimestamp() +
+					(long)(Stopwatch.Frequency * Math.Max(0, remaining.TotalSeconds));
+			}
+			var response = await _downloader.DownloadAsync(request);
+			if (response == null)
+			{
+				return;
+			}
+
+			response.AttachRequestContext(request);
+			response.Agent = _options.AgentId;
+
+			var topic = string.Format(Topics.Spider, request.Owner);
+			await _messageQueue.PublishAsBytesAsync(topic, response);
+
+			if (_messageQueue.IsDistributed)
+			{
+				_logger.LogInformation("Agent {AgentName} download {RequestUri}, {Hash} for {Owner} completed",
+					_options.AgentName, request.RequestUri, request.Hash, request.Owner);
+			}
+			else
+			{
+				_logger.LogInformation("{SpiderId} download {RequestUri}, {Hash} completed",
+					request.Owner, request.RequestUri, request.Hash);
 			}
 		}
 

@@ -12,8 +12,7 @@ namespace LucasSpider.Scheduler
 	/// </summary>
 	public class QueueDistinctDfsScheduler : SchedulerBase
 	{
-		private readonly List<Request> _requests =
-			new();
+		private readonly List<Request> _requests = new();
 
 		public QueueDistinctDfsScheduler(IDuplicateRemover duplicateRemover, IRequestHasher requestHasher) :
 			base(
@@ -21,11 +20,9 @@ namespace LucasSpider.Scheduler
 		{
 		}
 
-		public override void Dispose()
-		{
-			_requests.Clear();
-			base.Dispose();
-		}
+		protected override void DisposeItems() => _requests.Clear();
+
+		protected override IEnumerable<Request> Items => _requests;
 
 		/// <summary>
 		/// If the request is not repeated, add it to the queue

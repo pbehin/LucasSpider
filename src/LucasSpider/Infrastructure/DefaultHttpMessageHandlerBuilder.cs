@@ -42,9 +42,24 @@ namespace LucasSpider.Infrastructure
 
 			var options = Services.GetService<IOptions<DownloaderOptions>>();
 
-			((HttpClientHandler)PrimaryHandler).AllowAutoRedirect = !options.Value.TrackRedirects;
+			var allowAutoRedirect = !options.Value.TrackRedirects;
+			var maxAutomaticRedirections = options.Value.MaximumAllowedRedirects;
 
-			((HttpClientHandler)PrimaryHandler).MaxAutomaticRedirections = options.Value.MaximumAllowedRedirects;
+			if (PrimaryHandler is HttpClientHandler httpClientHandler)
+			{
+				httpClientHandler.AllowAutoRedirect = allowAutoRedirect;
+				httpClientHandler.MaxAutomaticRedirections = maxAutomaticRedirections;
+			}
+			else
+			{
+				// The primary handler was supplied by the host (for example a SocketsHttpHandler, which
+				// cannot be referenced directly from this netstandard target). Apply the same redirect
+				// settings reflectively - both handler types expose identically named properties - so custom
+				// handlers are configured the same way instead of failing here with an InvalidCastException.
+				var handlerType = PrimaryHandler.GetType();
+				handlerType.GetProperty(nameof(HttpClientHandler.AllowAutoRedirect))?.SetValue(PrimaryHandler, allowAutoRedirect);
+				handlerType.GetProperty(nameof(HttpClientHandler.MaxAutomaticRedirections))?.SetValue(PrimaryHandler, maxAutomaticRedirections);
+			}
 
 			return CreateHandlerPipeline(PrimaryHandler, AdditionalHandlers);
 		}

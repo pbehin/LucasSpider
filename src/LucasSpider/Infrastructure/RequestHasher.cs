@@ -23,7 +23,6 @@ namespace LucasSpider.Infrastructure
 				request.Owner,
 				request.RequestUri.AbsoluteUri,
 				request.Method,
-				request.RequestedTimes,
 				request.Content
 			}.Serialize();
 			request.Hash = Convert.ToBase64String(_hashAlgorithmService.ComputeHash(bytes)).TrimEnd('=');

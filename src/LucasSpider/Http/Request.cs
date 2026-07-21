@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Serialization;
+using ConcurrentPriorityQueue.Core;
 using LucasSpider.Extensions;
 using LucasSpider.Infrastructure;
 using MessagePack;
@@ -14,9 +15,9 @@ namespace LucasSpider.Http
 	/// Request
 	/// </summary>
 	[Serializable]
-	public class Request : IDisposable, ICloneable
+	public class Request : IDisposable, ICloneable, IHavePriority<int>
 	{
-		private static HashSet<string> _hashBodyMethods = new() { "DELETE", "POST", "PATCH", "PUT" };
+		private static HashSet<string> _hashBodyMethods = ["DELETE", "POST", "PATCH", "PUT"];
 
 		[JsonInclude]
 		private RequestHeaders _headers;
@@ -38,6 +39,49 @@ namespace LucasSpider.Http
 		/// Request hash
 		/// </summary>
 		public string Hash { get; set; }
+
+		/// <summary>
+		/// Stable identifier for this logical request across retry attempts.
+		/// </summary>
+		public Guid CorrelationId { get; set; }
+
+		/// <summary>
+		/// Identifier unique to the current dispatch attempt.
+		/// </summary>
+		public Guid AttemptId { get; set; }
+
+		/// <summary>Immutable process-local half-open probe generation carried by the concrete dispatch.</summary>
+		public Guid? HostProbeToken { get; set; }
+
+		/// <summary>
+		/// One-based number of the current dispatch attempt.
+		/// </summary>
+		public int AttemptNumber { get; set; }
+
+		/// <summary>
+		/// UTC time at which the current dispatch attempt started.
+		/// </summary>
+		public DateTime AttemptStartedUtc { get; set; }
+
+		/// <summary>Wire-safe terminal instant for the current attempt; translated to local monotonic time on receipt.</summary>
+		public DateTimeOffset AttemptDeadlineUtc { get; set; }
+
+		/// <summary>
+		/// Process-local monotonic timestamp for the current attempt. This value is intentionally excluded
+		/// from serialization because stopwatch timestamps cannot be compared across machines.
+		/// </summary>
+		[IgnoreMember, JsonIgnore, Newtonsoft.Json.JsonIgnore]
+		public long AttemptStartedTimestamp { get; set; }
+
+		[IgnoreMember, JsonIgnore, Newtonsoft.Json.JsonIgnore]
+		public long AttemptDeadlineTimestamp { get; set; }
+
+		/// <summary>
+		/// Process-local version of the scheduler's logical entry. It is never part of
+		/// a wire message or request identity.
+		/// </summary>
+		[IgnoreMember, JsonIgnore, Newtonsoft.Json.JsonIgnore]
+		internal long SchedulerVersion { get; set; }
 
 		/// <summary>
 		/// Task ID
@@ -81,9 +125,11 @@ namespace LucasSpider.Http
 		public RequestPolicy Policy { get; set; }
 
 		/// <summary>
-		/// The number of times it has been retried
+		/// The number of times it has been retried. Exposed for read-only inspection by hosting
+		/// applications (e.g. to detect the final attempt when retries are exhausted); the setter
+		/// remains internal so callers still cannot mutate the retry count.
 		/// </summary>
-		internal int RequestedTimes { get; set; }
+		public int RequestedTimes { get; internal set; }
 
 		public Version Version
 		{
@@ -138,17 +184,7 @@ namespace LucasSpider.Http
 		public string PPPoERegex
 		{
 			get => _properties.ContainsKey(Const.PPPoEPattern) ? _properties[Const.PPPoEPattern]?.ToString() : null;
-			set
-			{
-				if (_properties.ContainsKey(Const.PPPoEPattern))
-				{
-					_properties[Const.PPPoEPattern] = value;
-				}
-				else
-				{
-					_properties.Add(Const.PPPoEPattern, value);
-				}
-			}
+			set => _properties[Const.PPPoEPattern] = value;
 		}
 
 		public Request()
@@ -202,7 +238,13 @@ namespace LucasSpider.Http
 			if (Headers.UserAgent.IsNullOrEmpty())
 			{
 				httpRequestMessage.Headers.TryAddWithoutValidation(HeaderNames.UserAgent,
-					"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.149 Safari/537.36 Edg/80.0.361.69");
+					"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0");
+			}
+
+			if(Headers.Accept.IsNullOrEmpty())
+			{
+				httpRequestMessage.Headers.TryAddWithoutValidation(HeaderNames.Accept,
+					"text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7");
 			}
 
 			if (Content != null && _hashBodyMethods.Contains(Method.ToUpper()))
@@ -271,9 +313,19 @@ namespace LucasSpider.Http
 				Policy = Policy,
 				RequestedTimes = RequestedTimes,
 				Hash = Hash,
+				CorrelationId = CorrelationId,
+				AttemptId = AttemptId,
+				HostProbeToken = HostProbeToken,
+				AttemptNumber = AttemptNumber,
+				AttemptStartedUtc = AttemptStartedUtc,
+				AttemptDeadlineUtc = AttemptDeadlineUtc,
+				AttemptStartedTimestamp = AttemptStartedTimestamp,
+				AttemptDeadlineTimestamp = AttemptDeadlineTimestamp,
+				SchedulerVersion = SchedulerVersion,
 				Version = Version,
 				Timeout = Timeout,
-				Speed = Speed
+				Speed = Speed,
+				Priority = Priority
 			};
 			foreach (var kv in Properties)
 			{
@@ -327,5 +379,7 @@ namespace LucasSpider.Http
 			_requestUri = requestUri;
 			_version = HttpVersion.Version11;
 		}
+
+		public int Priority { get; set; }
 	}
 }

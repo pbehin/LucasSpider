@@ -1,12 +1,13 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace LucasSpider.MessageQueue
 {
-	public class MessageQueue : IMessageQueue
+	public class MessageQueue() : IMessageQueue
 	{
 		private readonly ConcurrentDictionary<string, Channel<byte[]>> _channelDict =
 			new();

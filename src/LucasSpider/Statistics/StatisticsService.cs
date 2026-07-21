@@ -91,8 +91,8 @@ namespace LucasSpider.Statistics
 							var speed = (decimal)(statistics.Success /
 												  (now - (statistics.Start ?? now.AddMinutes(-1))).TotalSeconds);
 							_logger.LogInformation(
-								"{SpiderId} total {Total}, speed: {Speed}, success {Success}, failure {Failure}, left {left}",
-								print.SpiderId, statistics.Total, decimal.Round(speed, 2), statistics.Success, statistics.Failure, left);
+								"{SpiderId} total {Total}, speed: {Speed:F2}, success {Success}, failure {Failure}, left {left}",
+								print.SpiderId, statistics.Total, speed, statistics.Success, statistics.Failure, left);
 						}
 					}
 					else

@@ -27,6 +27,7 @@ namespace LucasSpider.Scheduler
 		/// Request to join the queue
 		/// </summary>
 		/// <param name="requests">Requests</param>
+		/// <param name="checkDuplication">Whether to check for duplication</param>
 		/// <returns>Number of queued entries</returns>
 		Task<int> EnqueueAsync(IEnumerable<Request> requests);
 
@@ -61,5 +62,26 @@ namespace LucasSpider.Scheduler
 		/// <param name="request"></param>
 		/// <returns></returns>
 		Task FailAsync(Request request);
+
+	}
+
+	/// <summary>Optional synchronous emptiness capability supplied by built-in schedulers.</summary>
+	public interface IEmptyScheduler
+	{
+		bool IsEmpty();
+	}
+
+	/// <summary>Internal additive continuation capability for versioned schedulers.</summary>
+	internal interface IContinuationScheduler
+	{
+		Task<int> EnqueueContinuationAsync(IEnumerable<Request> requests);
+	}
+
+	internal static class SchedulerContinuationExtensions
+	{
+		internal static Task<int> EnqueueContinuationAsync(this IScheduler scheduler, IEnumerable<Request> requests) =>
+			scheduler is IContinuationScheduler continuation
+				? continuation.EnqueueContinuationAsync(requests)
+				: scheduler.EnqueueAsync(requests);
 	}
 }

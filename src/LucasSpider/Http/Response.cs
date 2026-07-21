@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using MessagePack;
 
 namespace LucasSpider.Http
 {
@@ -32,6 +35,22 @@ namespace LucasSpider.Http
 		/// Request
 		/// </summary>
 		public string RequestHash { get; set; }
+
+		/// <summary>Stable identifier for the logical request across retries.</summary>
+		public Guid CorrelationId { get; set; }
+
+		/// <summary>Identifier unique to the dispatch attempt that produced this response.</summary>
+		public Guid AttemptId { get; set; }
+
+		/// <summary>One-based number of the dispatch attempt that produced this response.</summary>
+		public int AttemptNumber { get; set; }
+
+		/// <summary>Typed failure classification; <see cref="RequestFailureKind.None"/> for normal responses.</summary>
+		public RequestFailureKind FailureKind { get; set; }
+
+		/// <summary>In-process failure feedback context; excluded from distributed response serialization.</summary>
+		[IgnoreMember, JsonIgnore, Newtonsoft.Json.JsonIgnore]
+		public RequestFailureContext FailureContext { get; set; }
 
 		public Version Version
 		{
@@ -72,6 +91,9 @@ namespace LucasSpider.Http
 		/// Final address
 		/// </summary>
 		public Uri TargetUrl { get; set; }
+
+		/// <summary>Original request address before redirects.</summary>
+		public Uri OriginalRequestUri { get; set; }
 
 		/// <summary>
 		/// Redirects before the final address
@@ -152,29 +174,185 @@ namespace LucasSpider.Http
 
 		private static readonly Regex _redirectsRegex = new (@"(?:Load cannot follow more than \d+ redirections|net::ERR_TOO_MANY_REDIRECTS|NS_ERROR_REDIRECT_LOOP)");
 
-		public static Response CreateFailedResponse(Exception exception, string requestHash)
+		/// <summary>
+		/// Classifies a downloader exception without collapsing connection failures into timeouts.
+		/// </summary>
+		/// <param name="exception">Downloader exception to classify.</param>
+		/// <returns>The most specific supported request failure kind.</returns>
+		public static RequestFailureKind ClassifyFailure(Exception exception)
 		{
-			var isTimeout = exception is TaskCanceledException or TimeoutException;
-			var isHttpRequestException = exception is HttpRequestException;
-			var message = exception.Message;
-			var isRedirects = _redirectsRegex.IsMatch(message);
-			return CreateFailedResponse(isTimeout ? ResponseReasonPhraseConstants.ConnectionTimedOut : isRedirects ?
-				ResponseReasonPhraseConstants.TooManyRedirects : isHttpRequestException ? ResponseReasonPhraseConstants.NoResponse : message, requestHash);
+			if (exception == null)
+			{
+				return RequestFailureKind.Unknown;
+			}
+
+			for (Exception current = exception; current != null; current = current.InnerException)
+			{
+				if (current is TaskCanceledException or TimeoutException ||
+					string.Equals(current.GetType().FullName, "Microsoft.Playwright.TimeoutException", StringComparison.Ordinal))
+				{
+					return RequestFailureKind.Timeout;
+				}
+
+				if (current is SocketException socketException &&
+					socketException.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain)
+				{
+					return RequestFailureKind.Dns;
+				}
+
+				if (current is AuthenticationException)
+				{
+					return ContainsCertificateFailure(current.Message)
+						? RequestFailureKind.Certificate
+						: RequestFailureKind.Tls;
+				}
+			}
+
+			string message = exception.ToString();
+			if (message.IndexOf("Download is starting", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return RequestFailureKind.BrowserDownloadStarting;
+			}
+
+			if (ContainsCertificateFailure(message))
+			{
+				return RequestFailureKind.Certificate;
+			}
+
+			if (message.IndexOf("No such host", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("ERR_NAME_NOT_RESOLVED", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return RequestFailureKind.Dns;
+			}
+
+			if (message.IndexOf("TLS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("SSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+				message.IndexOf("handshake", StringComparison.OrdinalIgnoreCase) >= 0)
+			{
+				return RequestFailureKind.Tls;
+			}
+
+			return exception is HttpRequestException ? RequestFailureKind.Connection : RequestFailureKind.Unknown;
 		}
 
+		public static Response CreateFailedResponse(Exception exception, Request request)
+		{
+			if (exception == null) throw new ArgumentNullException(nameof(exception));
+			if (request == null) throw new ArgumentNullException(nameof(request));
+
+			var failureKind = ClassifyFailure(exception);
+			var message = exception.Message;
+			var isRedirects = _redirectsRegex.IsMatch(message);
+			return CreateFailedResponse(failureKind == RequestFailureKind.Timeout
+					? ResponseReasonPhraseConstants.ConnectionTimedOut
+					: isRedirects
+						? ResponseReasonPhraseConstants.TooManyRedirects
+						: exception is HttpRequestException
+							? ResponseReasonPhraseConstants.NoResponse
+							: message,
+				request,
+				isRedirects ? RequestFailureKind.Unknown : failureKind);
+		}
+
+		public static Response CreateFailedResponse(string message, Request request)
+		{
+			return CreateFailedResponse(message, request, RequestFailureKind.Unknown);
+		}
+
+		/// <summary>Source-compatible factory retained for exception/hash-only callers.</summary>
+		public static Response CreateFailedResponse(Exception exception, string requestHash)
+		{
+			if (exception == null) throw new ArgumentNullException(nameof(exception));
+			var failureKind = ClassifyFailure(exception);
+			var message = exception.Message;
+			var isRedirects = _redirectsRegex.IsMatch(message);
+			return CreateHashOnlyFailedResponse(
+				failureKind == RequestFailureKind.Timeout
+					? ResponseReasonPhraseConstants.ConnectionTimedOut
+					: isRedirects
+						? ResponseReasonPhraseConstants.TooManyRedirects
+						: exception is HttpRequestException
+							? ResponseReasonPhraseConstants.NoResponse
+							: message,
+				requestHash,
+				isRedirects ? RequestFailureKind.Unknown : failureKind);
+		}
+
+		/// <summary>Source-compatible factory retained for callers that only carry a request hash.</summary>
 		public static Response CreateFailedResponse(string message, string requestHash)
 		{
-			var isTimeout = message == ResponseReasonPhraseConstants.ConnectionTimedOut;
-			var isRedirects = message == ResponseReasonPhraseConstants.TooManyRedirects;
+			return CreateHashOnlyFailedResponse(message, requestHash, RequestFailureKind.Unknown);
+		}
 
+		/// <summary>Source-compatible typed factory retained for hash-only callers.</summary>
+		public static Response CreateFailedResponse(string message, string requestHash, RequestFailureKind failureKind)
+		{
+			return CreateHashOnlyFailedResponse(message, requestHash, failureKind);
+		}
+
+		private static Response CreateHashOnlyFailedResponse(string message, string requestHash, RequestFailureKind failureKind)
+		{
+			var isTimeout = failureKind is RequestFailureKind.Timeout or RequestFailureKind.QueueDeadline ||
+				message == ResponseReasonPhraseConstants.ConnectionTimedOut;
+			var isRedirects = message == ResponseReasonPhraseConstants.TooManyRedirects;
 			return new Response
 			{
 				RequestHash = requestHash,
 				StatusCode = (HttpStatusCode)(isTimeout ? ExtraHttpStatusCode.Timeout : isRedirects ? ExtraHttpStatusCode.TooManyRedirects : ExtraHttpStatusCode.ConnectionError),
 				ReasonPhrase = message,
+				FailureKind = isTimeout && failureKind == RequestFailureKind.Unknown ? RequestFailureKind.Timeout : failureKind,
 				Version = HttpVersion.Version11
 			};
 		}
+
+		/// <summary>
+		/// Creates a failed response with an explicit typed failure classification.
+		/// </summary>
+		/// <param name="message">Diagnostic reason phrase.</param>
+		/// <param name="request">Request that failed.</param>
+		/// <param name="failureKind">Typed failure classification.</param>
+		/// <returns>A response carrying request correlation and failure details.</returns>
+		public static Response CreateFailedResponse(string message, Request request, RequestFailureKind failureKind)
+		{
+			if (request == null) throw new ArgumentNullException(nameof(request));
+
+			var isTimeout = failureKind is RequestFailureKind.Timeout or RequestFailureKind.QueueDeadline ||
+				message == ResponseReasonPhraseConstants.ConnectionTimedOut;
+			var isRedirects = message == ResponseReasonPhraseConstants.TooManyRedirects;
+
+			var response = new Response
+			{
+				StatusCode = (HttpStatusCode)(isTimeout ? ExtraHttpStatusCode.Timeout : isRedirects ? ExtraHttpStatusCode.TooManyRedirects : ExtraHttpStatusCode.ConnectionError),
+				ReasonPhrase = message,
+				FailureKind = isTimeout && failureKind == RequestFailureKind.Unknown ? RequestFailureKind.Timeout : failureKind,
+				Version = HttpVersion.Version11,
+			};
+
+			return response.AttachRequestContext(request);
+		}
+
+		/// <summary>
+		/// Copies stable request and attempt correlation fields onto this response.
+		/// </summary>
+		/// <param name="request">Request that produced the response.</param>
+		/// <returns>This response instance.</returns>
+		public Response AttachRequestContext(Request request)
+		{
+			if (request == null) throw new ArgumentNullException(nameof(request));
+
+			RequestHash = request.Hash;
+			CorrelationId = request.CorrelationId;
+			AttemptId = request.AttemptId;
+			AttemptNumber = request.AttemptNumber;
+			OriginalRequestUri = request.RequestUri;
+			TargetUrl ??= request.RequestUri;
+
+			return this;
+		}
+
+		private static bool ContainsCertificateFailure(string message) =>
+			message?.IndexOf("certificate", StringComparison.OrdinalIgnoreCase) >= 0 ||
+			message?.IndexOf("NotTimeValid", StringComparison.OrdinalIgnoreCase) >= 0;
 
 		public object Clone()
 		{
@@ -182,12 +360,17 @@ namespace LucasSpider.Http
 			{
 				Agent = Agent,
 				RequestHash = RequestHash,
+				CorrelationId = CorrelationId,
+				AttemptId = AttemptId,
+				AttemptNumber = AttemptNumber,
+				FailureKind = FailureKind,
 				Version = Version,
 				StatusCode = StatusCode,
 				ReasonPhrase = ReasonPhrase,
 				Content = (ByteArrayContent)((Content as IHttpContent)?.Clone()),
 				Elapsed = Elapsed,
 				TargetUrl = TargetUrl,
+				OriginalRequestUri = OriginalRequestUri,
 				Redirects = [],
 				TimeToHeaders = TimeToHeaders
 			};

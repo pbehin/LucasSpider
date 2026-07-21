@@ -22,11 +22,9 @@ namespace LucasSpider.Scheduler
 		{
 		}
 
-		public override void Dispose()
-		{
-			_requests.Clear();
-			base.Dispose();
-		}
+		protected override void DisposeItems() => _requests.Clear();
+
+		protected override IEnumerable<Request> Items => _requests;
 
 		/// <summary>
 		/// If the request is not repeated, add it to the queue
@@ -58,7 +56,7 @@ namespace LucasSpider.Scheduler
 			}
 			else
 			{
-				start = _requests.Count - dequeueCount - 1;
+				start = _requests.Count - dequeueCount;
 			}
 
 			var requests = new List<Request>();

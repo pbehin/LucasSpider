@@ -31,5 +31,16 @@ namespace LucasSpider.Scheduler
 			});
 			return builder;
 		}
+
+		public static Builder UsePriorityQueueDistinctBfsScheduler<TDuplicateRemover>(this Builder builder)
+			where TDuplicateRemover : class, IDuplicateRemover
+		{
+			builder.ConfigureServices(x =>
+			{
+				x.TryAddSingleton<IDuplicateRemover, TDuplicateRemover>();
+				x.TryAddSingleton<IScheduler, PriorityQueueDistinctBfsScheduler>();
+			});
+			return builder;
+		}
 	}
 }

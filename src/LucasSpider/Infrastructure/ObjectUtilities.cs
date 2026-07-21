@@ -41,6 +41,11 @@ namespace LucasSpider.Infrastructure
 
 		public static void DisposeSafelyAndLog(ILogger logger, IEnumerable<IDisposable> objs)
 		{
+			if(objs == null)
+			{
+				return;
+			}
+
 			foreach (var obj in objs)
 			{
 				try
@@ -49,7 +54,7 @@ namespace LucasSpider.Infrastructure
 				}
 				catch (Exception e)
 				{
-					logger.LogWarning("Dispose {obj} failed: {e}", obj, e);
+					logger?.LogWarning("Dispose {obj} failed: {e}", obj, e);
 				}
 			}
 		}

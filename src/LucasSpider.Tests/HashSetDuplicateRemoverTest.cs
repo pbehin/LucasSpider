@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Threading.Tasks;
 using LucasSpider.Http;
 using LucasSpider.Infrastructure;
@@ -52,13 +53,16 @@ namespace LucasSpider.Tests
 			var isDuplicate = await scheduler.IsDuplicateAsync(r1);
 
 			Assert.False(isDuplicate);
-			Parallel.For(0, 1000, new ParallelOptions {MaxDegreeOfParallelism = 30}, async i =>
+			var duplicateChecks = Enumerable.Range(0, 1000).Select(async _ =>
 			{
-				var r = new Request("http://www.a.com") {Owner = ownerId};
-				requestHasher.ComputeHash(r);
-				isDuplicate = await scheduler.IsDuplicateAsync(r);
-				Assert.True(isDuplicate);
-			});
+				var request = new Request("http://www.a.com") {Owner = ownerId};
+				requestHasher.ComputeHash(request);
+				return await scheduler.IsDuplicateAsync(request);
+			}).ToArray();
+
+			var results = await Task.WhenAll(duplicateChecks);
+			Assert.All(results, Assert.True);
+			Assert.Equal(1, await scheduler.GetTotalAsync());
 		}
 	}
 }

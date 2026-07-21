@@ -37,6 +37,8 @@ namespace LucasSpider.Downloader
 		{
 			var httpResponseMessages = new List<HttpResponseMessage>();
 			var httpRequestMessages = new List<HttpRequestMessage>();
+			var trackingId = request.AttemptId != Guid.Empty ? request.AttemptId : Guid.NewGuid();
+			var attemptStopwatch = Stopwatch.StartNew();
 			try
 			{
 				var httpRequestMessage = request.ToHttpRequestMessage();
@@ -52,22 +54,39 @@ namespace LucasSpider.Downloader
 				bool redirected;
 				var firstInChain = true;
 				var originalUrl = httpRequestMessage.RequestUri.AbsoluteUri;
-				var trackingId = Guid.NewGuid();
-
 				do
 				{
 					var url = httpRequestMessage.RequestUri.AbsoluteUri;
-					Logger.LogWithProperties(l => l.LogDebug("{Downloader} for {Owner} requesting {RequestUri}",
+					Logger.LogWithProperties(l => l.LogDebug("{Downloader} for {SpiderId} requesting {RequestUri}",
 							nameof(HttpClientDownloader), request.Owner, url),
+						("Hash", request.Hash),
 						("Url", url),
 						("OriginalUrl", originalUrl),
 						("FirstInChain", firstInChain),
 						("ServiceEventName", "Downloader"),
 						("ServiceEventType", "RequestSent"),
+						("CorrelationId", request.CorrelationId),
+						("AttemptId", request.AttemptId),
+						("AttemptNumber", request.AttemptNumber),
+						("NormalizedHost", HostKey.Normalize(request.RequestUri)),
 						("TrackingId", trackingId));
 
 					stopwatch.Restart();
 					httpResponseMessage = await SendAsync(httpClient, httpRequestMessage);
+					var time = stopwatch.ElapsedMilliseconds;
+					Logger.LogWithProperties(l => l.LogDebug("{Downloader} for {SpiderId} received header response for {RequestUri} in {ElapsedMilliseconds}ms",
+							nameof(HttpClientDownloader), request.Owner, url, time),
+						("Hash", request.Hash),
+						("Url", url),
+						("OriginalUrl", originalUrl),
+						("FirstInChain", firstInChain),
+						("ServiceEventName", "Downloader"),
+						("ServiceEventType", "ResponseReceived"),
+						("CorrelationId", request.CorrelationId),
+						("AttemptId", request.AttemptId),
+						("AttemptNumber", request.AttemptNumber),
+						("NormalizedHost", HostKey.Normalize(request.RequestUri)),
+						("TrackingId", trackingId));
 					headersTime = stopwatch.ElapsedMilliseconds;
 
 					var statusCode = httpResponseMessage.StatusCode;
@@ -96,27 +115,39 @@ namespace LucasSpider.Downloader
 					}
 					else if (redirected && redirects > _allowedRedirects)
 					{
-						Logger.LogWithProperties(l => l.LogWarning("{Downloader} for {Owner} got too many redirects for {RequestUri}",
+						Logger.LogWithProperties(l => l.LogWarning("{Downloader} for {SpiderId} got too many redirects for {RequestUri}",
 								nameof(HttpClientDownloader), request.Owner, url),
+								("Hash", request.Hash),
 								("Url", url),
 								("OriginalUrl", originalUrl),
 								("RedirectCount", redirects),
 								("ServiceEventName", "Downloader"),
 								("ServiceEventType", "ResponseReceived"),
+								("CorrelationId", request.CorrelationId),
+								("AttemptId", request.AttemptId),
+								("AttemptNumber", request.AttemptNumber),
+								("NormalizedHost", HostKey.Normalize(request.RequestUri)),
 								("TrackingId", trackingId));
 
-						return Response.CreateFailedResponse(ResponseReasonPhraseConstants.TooManyRedirects, request.Hash);
+						var failedResponse = Response.CreateFailedResponse(ResponseReasonPhraseConstants.TooManyRedirects, request);
+						failedResponse.Elapsed = attemptStopwatch.Elapsed;
+						return failedResponse;
 					}
 
 					firstInChain = false;
 
-					Logger.LogWithProperties(l => l.LogDebug("{Downloader} for {Owner} received {RequestUri} with {StatusCode}",
+					Logger.LogWithProperties(l => l.LogDebug("{Downloader} for {SpiderId} received response for {RequestUri} with {StatusCode}",
 							nameof(HttpClientDownloader), request.Owner, url, statusCode),
+						("Hash", request.Hash),
 						("Url", url),
 						("OriginalUrl", originalUrl),
 						("Redirected", redirected),
 						("ServiceEventName", "Downloader"),
 						("ServiceEventType", "ResponseReceived"),
+						("CorrelationId", request.CorrelationId),
+						("AttemptId", request.AttemptId),
+						("AttemptNumber", request.AttemptNumber),
+						("NormalizedHost", HostKey.Normalize(request.RequestUri)),
 						("TrackingId", trackingId));
 
 				} while (redirected);
@@ -125,24 +156,44 @@ namespace LucasSpider.Downloader
 				if (response != null)
 				{
 					response.Version = response.Version == null ? HttpVersion.Version11 : response.Version;
+					response.Elapsed = response.Elapsed > TimeSpan.Zero ? response.Elapsed : attemptStopwatch.Elapsed;
+					response.AttachRequestContext(request);
 					return response;
 				}
 
 				response = await httpResponseMessage.ToResponseAsync();
-				stopwatch.Stop();
+				attemptStopwatch.Stop();
 
-				response.Elapsed = stopwatch.Elapsed;
+				response.Elapsed = attemptStopwatch.Elapsed;
 				response.RequestHash = request.Hash;
 				response.Version = httpResponseMessage.Version;
 				response.Redirects = redirectResponses;
 				response.TimeToHeaders = TimeSpan.FromMilliseconds(headersTime);
 				response.TargetUrl = targetUrl;
+				response.AttachRequestContext(request);
 
 				return response;
 			}
 			catch (Exception e)
 			{
-				return Response.CreateFailedResponse(e, request.Hash);
+				var failedResponse = Response.CreateFailedResponse(e, request);
+				failedResponse.Elapsed = attemptStopwatch.Elapsed;
+				Logger.LogWithProperties(l => l.LogWarning(e, "{Downloader} {RequestUri} failed via {SpiderId} with status code: {StatusCode}, reason phrase: {ReasonPhrase}, speed {Speed}",
+						nameof(HttpClientDownloader), request.RequestUri, request.Owner, failedResponse.StatusCode, failedResponse.ReasonPhrase, request.Speed),
+					("Hash", request.Hash),
+					("Url", request.RequestUri?.AbsoluteUri),
+					("OriginalUrl", request.RequestUri?.AbsoluteUri),
+					("ServiceEventName", "Downloader"),
+					("ServiceEventType", "FailedResponse"),
+					("CorrelationId", request.CorrelationId),
+					("AttemptId", request.AttemptId),
+					("AttemptNumber", request.AttemptNumber),
+					("NormalizedHost", HostKey.Normalize(request.RequestUri)),
+					("FailureKind", failedResponse.FailureKind),
+					("ConfiguredTimeoutMs", request.Timeout),
+					("ElapsedMs", failedResponse.Elapsed.TotalMilliseconds),
+					("TrackingId", trackingId));
+				return failedResponse;
 			}
 			finally
 			{

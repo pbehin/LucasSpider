@@ -141,6 +141,11 @@ namespace LucasSpider.Proxy
 			{
 				await _pool.ReturnAsync(_proxy, HttpStatusCode.OK);
 			}
+
+			public void Cancel(ITimeout _)
+			{
+				throw new NotImplementedException();
+			}
 		}
 	}
 }

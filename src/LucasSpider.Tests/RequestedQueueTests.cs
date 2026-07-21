@@ -1,15 +1,32 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
+using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using LucasSpider.Http;
 using LucasSpider.Infrastructure;
+using Microsoft.Extensions.Logging;
+using Moq;
 using Xunit;
 
 namespace LucasSpider.Tests
 {
 	public class RequestedQueueTests
 	{
+		[Fact]
+		public void ExactAttemptDequeue_DoesNotRemoveAnotherSameHashAttempt()
+		{
+			using var queue = new RequestedQueue();
+			var hasher = new RequestHasher(new MurmurHashAlgorithmService());
+			var first = new Request("http://www.example.test/same") { Timeout = 2000, AttemptId = Guid.NewGuid() };
+			var second = new Request("http://www.example.test/same") { Timeout = 2000, AttemptId = Guid.NewGuid() };
+			hasher.ComputeHash(first); hasher.ComputeHash(second);
+			Assert.True(queue.Enqueue(first));
+			Assert.True(queue.Enqueue(second));
+			Assert.Same(first, queue.Dequeue(first.AttemptId, first.Hash));
+			Assert.Equal(1, queue.Count);
+			Assert.Same(second, queue.Dequeue(second.AttemptId, second.Hash));
+		}
 		[Fact]
 		public void Enqueue()
 		{
@@ -30,13 +47,14 @@ namespace LucasSpider.Tests
 		[Fact]
 		public void DequeueTimeout()
 		{
-			var queue = new RequestedQueue();
+			using var queue = new RequestedQueue();
 			var request = new Request("http://www.baidu.com") {Timeout = 2000};
 			var requestHasher = new RequestHasher(new MurmurHashAlgorithmService());
 			requestHasher.ComputeHash(request);
 			queue.Enqueue(request);
 			Assert.Equal(1, queue.Count);
-			Thread.Sleep(2500);
+			object activeAttempt = GetActiveAttempt(queue, request.AttemptId);
+			Expire(queue, activeAttempt);
 			Assert.Null(queue.Dequeue(request.Hash));
 			var timeoutRequests = queue.GetAllTimeoutList();
 			Assert.Single(timeoutRequests);
@@ -52,7 +70,6 @@ namespace LucasSpider.Tests
 			requestHasher.ComputeHash(request);
 			queue.Enqueue(request);
 			Assert.Equal(1, queue.Count);
-			Thread.Sleep(1000);
 			var request2 = queue.Dequeue(request.Hash);
 			Assert.NotNull(request2);
 			Assert.Equal(request, request2);
@@ -107,76 +124,162 @@ namespace LucasSpider.Tests
 		/// This test will FAIL with current implementation and PASS after fix.
 		/// </summary>
 		[Fact]
-		public void SameHashReuse_OldTimerShouldNotAffectNewRequest()
+		public void SameHashReuse_StaleDeadlineCannotRemoveNewAttempt()
 		{
-			var queue = new RequestedQueue();
+			using var queue = new RequestedQueue();
 			var requestHasher = new RequestHasher(new MurmurHashAlgorithmService());
 
-			// Create the request A with 2s timeout
-			var requestA = new Request("http://www.example.com/page") {
-				Timeout = 2000,
-				Timestamp = DateTimeOffset.Now.ToUnixTimeMilliseconds()
-			};
+			var requestA = new Request("http://www.example.com/page") { Timeout = 2000, AttemptId = Guid.NewGuid() };
 			requestHasher.ComputeHash(requestA);
 
-			// T=0: Enqueue request A
-			queue.Enqueue(requestA);
+			Assert.True(queue.Enqueue(requestA));
 			Assert.Equal(1, queue.Count);
+			object staleDeadlineOwner = GetActiveAttempt(queue, requestA.AttemptId);
 
-			// T=1s: Response for A arrives - dequeue A
-			Thread.Sleep(1000);
-			var dequeuedA = queue.Dequeue(requestA.Hash);
-			Assert.NotNull(dequeuedA);
+			Assert.Same(requestA, queue.Dequeue(requestA.AttemptId, requestA.Hash));
 			Assert.Equal(0, queue.Count);
 
-			// Immediately enqueue request B with the SAME hash
-			// (In the real scenario, this could be a retry or same URL requested again)
-			var requestB = new Request("http://www.example.com/page1") {
-				Timeout = 2000,
-				Timestamp = DateTimeOffset.Now.ToUnixTimeMilliseconds()
-			};
+			var requestB = new Request("http://www.example.com/page") { Timeout = 2000, AttemptId = Guid.NewGuid() };
 			requestHasher.ComputeHash(requestB);
-
-			queue.Enqueue(requestB);
+			Assert.Equal(requestA.Hash, requestB.Hash);
+			Assert.True(queue.Enqueue(requestB));
 			Assert.Equal(1, queue.Count);
 
-			var requestC = new Request("http://www.example.com/page") {
-				Timeout = 2000,
-				Timestamp = DateTimeOffset.Now.ToUnixTimeMilliseconds()
-			};
-			requestHasher.ComputeHash(requestC);
+			// Execute A's captured deadline ownership directly. This avoids a wall-clock race while
+			// exercising the same exact-entry removal used by TimeoutTask.
+			Expire(queue, staleDeadlineOwner);
 
-			queue.Enqueue(requestC);
-			Assert.Equal(2, queue.Count);
-
-
-			// T=2s: Timer for request A fires (1s after A was enqueued + 1s wait)
-			// Wait for A's timer to fire (it was set for 2s from T=0, so 1s more)
-			Thread.Sleep(1100);
-
-			// EXPECTED CORRECT BEHAVIOR:
-			// Request B should still be in the queue - A's timer should NOT affect it
-			// B was only enqueued ~1s ago, so its timer shouldn't fire until ~3s from the start
-
-			// Try to dequeue B - it should still be there
-			var dequeuedB = queue.Dequeue(requestB.Hash);
-
-			// With the bug: dequeuedB is null because A's timer removed B
-			// After fix: dequeuedB is not null, B is still in the queue
-			Assert.NotNull(dequeuedB);
-
-			// Try to dequeue C - it should still be there
-			var dequeuedC = queue.Dequeue(requestC.Hash);
-
-			// With the bug: dequeuedB is null because A's timer removed B
-			// After fix: dequeuedB is not null, B is still in the queue
-			Assert.NotNull(dequeuedC);
-
-			// Also, verify nothing is in a timeout list for B
-			// (A completed successfully, B was just dequeued successfully)
-			var timeoutList = queue.GetAllTimeoutList();
-			Assert.Empty(timeoutList);
+			Assert.Equal(1, queue.Count);
+			Assert.Same(requestB, queue.Dequeue(requestB.AttemptId, requestB.Hash));
+			Assert.Empty(queue.GetAllTimeoutList());
 		}
+
+		[Fact]
+		public void ResponseWinningAtDeadline_SuppressesLateTimeoutAndEmitsLifecycleDiagnostic()
+		{
+			var logger = new Mock<ILogger<Spider>>();
+			using var queue = new RequestedQueue(logger.Object, TimeSpan.FromMilliseconds(25));
+			var request = new Request("https://example.test/response-wins") { Timeout = 2000, AttemptId = Guid.NewGuid(), Hash = "response-wins" };
+			Assert.True(queue.Enqueue(request));
+			object activeAttempt = GetActiveAttempt(queue, request.AttemptId);
+
+			Assert.Same(request, queue.Dequeue(request.AttemptId, request.Hash));
+			Expire(queue, activeAttempt);
+
+			Assert.Empty(queue.GetAllTimeoutList());
+			VerifyLifecycleLog(logger, "ignored late QueueDeadline completion", request.AttemptId);
+		}
+
+		[Fact]
+		public void DeadlineWinningAtDeadline_SuppressesLateResponseAndQueuesExactlyOneTimeout()
+		{
+			var logger = new Mock<ILogger<Spider>>();
+			using var queue = new RequestedQueue(logger.Object, TimeSpan.FromMilliseconds(25));
+			var request = new Request("https://example.test/deadline-wins") { Timeout = 2000, AttemptId = Guid.NewGuid(), Hash = "deadline-wins" };
+			Assert.True(queue.Enqueue(request));
+			object activeAttempt = GetActiveAttempt(queue, request.AttemptId);
+
+			Expire(queue, activeAttempt);
+			Assert.Null(queue.Dequeue(request.AttemptId, request.Hash));
+
+			Assert.Equal([request], queue.GetAllTimeoutList());
+			Assert.Empty(queue.GetAllTimeoutList());
+			VerifyLifecycleLog(logger, "ignored late Response completion", request.AttemptId);
+		}
+
+		[Fact]
+		public void Clone_PreservesTheSingleMonotonicAttemptDeadline()
+		{
+			var request = new Request("https://example.test/deadline")
+			{
+				AttemptId = Guid.NewGuid(),
+				AttemptStartedTimestamp = 123_456,
+				AttemptDeadlineTimestamp = 987_654,
+				Timeout = 15_000
+			};
+
+			Request clone = Assert.IsType<Request>(request.Clone());
+
+			Assert.Equal(request.AttemptId, clone.AttemptId);
+			Assert.Equal(request.AttemptStartedTimestamp, clone.AttemptStartedTimestamp);
+			Assert.Equal(request.AttemptDeadlineTimestamp, clone.AttemptDeadlineTimestamp);
+		}
+
+		[Fact]
+		public async Task TimeoutDrain_RetainsCompletionPublishedWhileDrainIsGated()
+		{
+			using var queue = new RequestedQueue();
+			var hasher = new RequestHasher(new MurmurHashAlgorithmService());
+			var first = new Request("https://example.test/first") { Timeout = 2000 };
+			var second = new Request("https://example.test/second") { Timeout = 2000 };
+			hasher.ComputeHash(first); hasher.ComputeHash(second);
+			Assert.True(queue.Enqueue(first)); Assert.True(queue.Enqueue(second));
+			Expire(queue, GetActiveAttempt(queue, first.AttemptId));
+
+			var entered = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+			var release = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+			queue.BeforeTimeoutDrainContinue = () => { entered.TrySetResult(null); release.Task.GetAwaiter().GetResult(); };
+			var drain = Task.Run(queue.GetAllTimeoutList);
+			await entered.Task;
+			Expire(queue, GetActiveAttempt(queue, second.AttemptId));
+			release.TrySetResult(null);
+
+			var drained = await drain;
+			Assert.Equal(2, drained.Length);
+			Assert.Empty(queue.GetAllTimeoutList());
+		}
+
+		[Fact]
+		public async Task TerminalTombstones_ExpireAndStopRetainingLateResponsesAfterGrace()
+		{
+			using var queue = new RequestedQueue(null, TimeSpan.FromMilliseconds(10));
+			var request = new Request("https://example.test/expiry") { Timeout = 2000, AttemptId = Guid.NewGuid(), Hash = "expiry" };
+			Assert.True(queue.Enqueue(request));
+			Assert.Same(request, queue.Dequeue(request.AttemptId, request.Hash));
+			Assert.Equal(1, queue.TerminalRecordCount);
+			// Production retention intentionally has a one-second lower bound, even when the injected grace is smaller.
+			await Task.Delay(1100);
+			Assert.Null(queue.Dequeue(request.AttemptId, request.Hash));
+			Assert.Equal(0, queue.TerminalRecordCount);
+		}
+
+		[Fact]
+		public void TerminalTombstones_ConcurrentTerminalization_TrimsFifoOverflowAndKeepsExactIds()
+		{
+			using var queue = new RequestedQueue(null, TimeSpan.FromMinutes(1));
+			var requests = Enumerable.Range(0, 4_120).Select(i => new Request($"https://example.test/{i}")
+			{
+				Timeout = 2000, AttemptId = Guid.NewGuid(), Hash = $"terminal-{i}"
+			}).ToArray();
+			foreach (var request in requests) Assert.True(queue.Enqueue(request));
+			Parallel.ForEach(requests, request => Assert.Same(request, queue.Dequeue(request.AttemptId, request.Hash)));
+			Assert.InRange(queue.TerminalRecordCount, 1, 4096);
+			Assert.Null(queue.Dequeue(requests[0].AttemptId, requests[0].Hash));
+			Assert.Null(queue.Dequeue(requests[^1].AttemptId, requests[^1].Hash));
+		}
+
+		private static object GetActiveAttempt(RequestedQueue queue, Guid attemptId)
+		{
+			var dictionary = typeof(RequestedQueue).GetField("_dict", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(queue)
+				?? throw new InvalidOperationException("RequestedQueue active-attempt storage was not found.");
+			return dictionary.GetType().GetProperty("Item")?.GetValue(dictionary, new object[] { attemptId })
+				?? throw new InvalidOperationException("RequestedQueue active attempt was not found.");
+		}
+
+		private static void Expire(RequestedQueue queue, object activeAttempt)
+		{
+			var timeout = typeof(RequestedQueue).GetMethod("Timeout", BindingFlags.Instance | BindingFlags.NonPublic)
+				?? throw new InvalidOperationException("RequestedQueue timeout path was not found.");
+			timeout.Invoke(queue, new[] { activeAttempt });
+		}
+
+		private static void VerifyLifecycleLog(Mock<ILogger<Spider>> logger, string message, Guid attemptId) =>
+			logger.Verify(value => value.Log(
+				LogLevel.Information,
+				It.IsAny<EventId>(),
+				It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains(message, StringComparison.Ordinal) && state.ToString()!.Contains(attemptId.ToString(), StringComparison.Ordinal)),
+				It.IsAny<Exception>(),
+				It.IsAny<Func<It.IsAnyType, Exception, string>>()), Times.Once);
 	}
 }
 

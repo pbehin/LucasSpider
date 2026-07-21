@@ -4,6 +4,8 @@ namespace LucasSpider
 {
 	public class SpiderOptions: ICloneable
 	{
+		/// <summary>Grace after an attempt deadline for downloader-to-queue handoff.</summary>
+		public int QueueHandoffGraceMilliseconds { get; set; } = 2000;
 		/// <summary>
 		/// Request queue count limit
 		/// </summary>

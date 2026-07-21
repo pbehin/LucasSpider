@@ -62,6 +62,13 @@ namespace LucasSpider.MessageQueue
 			{
 				public string SpiderId { get; set; }
 			}
+
+			public class SpeedChanged : Message
+			{
+				public string SpiderId { get; set; }
+				public double OldSpeed { get; set; }
+				public double NewSpeed { get; set; }
+			}
 		}
 
 		public static class Statistics
