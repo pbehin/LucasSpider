@@ -378,3 +378,4 @@ miniprogram_npm/
 
 # Environment variables file
 .env
+docs/**
